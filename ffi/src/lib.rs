@@ -192,6 +192,11 @@ pub unsafe extern "C" fn free_drop_script_error(error: *mut c_char) {
 #[derive(Debug, Clone)]
 pub struct CommandResponse {
     pub response_type: ResponseType,
+    /// The integer of an `Int` response. For an `Error` response (an error
+    /// nested in a reply, such as a failed node in a partial-results map),
+    /// [`RequestErrorType::Timeout`] for a node that did not answer in time,
+    /// [`RequestErrorType::Disconnect`] for a node the client lost or could not
+    /// connect to, else 0.
     pub int_value: i64,
     pub float_value: c_double,
     pub bool_value: bool,
@@ -960,8 +965,9 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
     expires_at_epoch_millis: *mut i64,
 ) -> u8;
 
-/// Nullable custom AWS credential-provider callback accepted by [`create_client`]. Pass
-/// `None`/`NULL` to use the default AWS credential chain.
+/// Nullable custom AWS credential-provider callback accepted by
+/// [`create_client_with_credential_provider`] and [`create_client_from_uri`]. Pass `None`/`NULL`
+/// to use the default AWS credential chain.
 ///
 /// The Rust core invokes the callback whenever it needs fresh credentials to generate an IAM
 /// token, possibly many times while the client is active. All string outputs must be UTF-8. The
@@ -989,7 +995,7 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 /// All other status values are invalid.
 ///
 /// # Parameters
-/// * `client_id` - The client identifier passed to `create_client`.
+/// * `client_id` - The client identifier passed to the client creation function.
 /// * `access_key_id_buf` - Buffer to write the AWS Access Key ID into.
 /// * `access_key_id_buf_len` - Capacity of `access_key_id_buf`.
 /// * `access_key_id_len` - Output: actual or required byte length of the AWS Access Key ID.
@@ -2060,6 +2066,8 @@ fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
 pub struct ClientAdapter {
     runtime: ManuallyDrop<Runtime>,
     pipe_client_id: std::sync::atomic::AtomicU64,
+    /// How an async client's push handler delivers pushes, fixed at creation.
+    async_push_delivery: AsyncPushDeliveryMode,
     /// Provider callbacks may outlive their timeout and must not block runtime destruction.
     has_external_blocking_provider: bool,
     /// Background runtime for spawned tasks (connection drivers, reconnection, cluster manager).
@@ -2136,6 +2144,11 @@ impl ClientAdapter {
     where
         Fut: Future<Output = RedisResult<Value>> + Send + 'static,
     {
+        // Boxed first, so only a pointer moves through the frames below (`block_on_sync`,
+        // `block_on_worker`, the runtime's spawn) on the foreign caller's thread, whose stack can
+        // be 128 KiB (musl). A request future of a few KiB, such as one that awaits the unboxed
+        // `send_command`, moved by value through them overflows that stack in a debug build.
+        let request_future = Box::pin(request_future);
         match self.core.client_type {
             ClientType::AsyncClient {
                 success_callback,
@@ -3006,7 +3019,7 @@ mod tests_block_on_worker {
         let in_task = dispatch.clone();
         let error = block_on_worker(&runtime(), Some(&dispatch), async move {
             in_task.run(|| {
-                create_client_internal(&[], ClientType::SyncClient, None, None, None, 0)
+                create_client_internal(&[], ClientType::SyncClient, None, None, None, 0, 0)
                     .err()
                     .map(|error| error.message)
             })
@@ -3025,7 +3038,7 @@ mod tests_block_on_worker {
         address.port = 1;
         request.addresses.push(address);
         let bytes = request.write_to_bytes().unwrap();
-        create_client_internal(&bytes, ClientType::SyncClient, None, None, None, 0)
+        create_client_internal(&bytes, ClientType::SyncClient, None, None, None, 0, 0)
             .unwrap_or_else(|error| panic!("{}", error.message))
             .cast()
     }
@@ -3130,6 +3143,8 @@ mod tests_block_on_worker {
     }
 }
 
+/// `client_id` is passed to the address resolver and credential provider callbacks.
+/// `pipe_client_id` routes an async client's results and pushes through the async pipe; 0 opts out.
 fn create_client_internal(
     connection_request_bytes: &[u8],
     client_type: ClientType,
@@ -3137,6 +3152,7 @@ fn create_client_internal(
     address_resolver: AddressResolverCallback,
     credential_provider: Option<NonNullCredentialProviderCallback>,
     client_id: usize,
+    pipe_client_id: u64,
 ) -> Result<*const ClientAdapter, CreateClientError> {
     // Checked before any runtime is built: dropping one here would panic.
     if CallerDispatch::is_pumping() {
@@ -3285,7 +3301,8 @@ fn create_client_internal(
     let pubsub_callback_store = Arc::new(std::sync::RwLock::new(pubsub_callback));
     let client_adapter = Arc::new(ClientAdapter {
         runtime: ManuallyDrop::new(runtime),
-        pipe_client_id: std::sync::atomic::AtomicU64::new(client_id as u64),
+        pipe_client_id: std::sync::atomic::AtomicU64::new(pipe_client_id),
+        async_push_delivery: async_push_delivery_mode(pubsub_callback, pipe_client_id),
         has_external_blocking_provider,
         background_runtime: ManuallyDrop::new(background_runtime),
         core,
@@ -3301,7 +3318,7 @@ fn create_client_internal(
         .as_ref()
         .unwrap_or(&client_adapter.runtime);
     let callback_store = pubsub_callback_store.clone();
-    let async_push_delivery = async_push_delivery_mode(pubsub_callback, client_id as u64);
+    let async_push_delivery = client_adapter.async_push_delivery;
     if is_sync {
         // Sync clients: direct callback (CFFI acquires GIL automatically).
         spawn_runtime.spawn(async move {
@@ -3361,14 +3378,22 @@ unsafe fn create_client_response(
     let request_bytes =
         unsafe { std::slice::from_raw_parts(connection_request_bytes, connection_request_len) };
     let client_type = unsafe { &*client_type };
-    let response = match create_client_internal(
+    connection_response(create_client_internal(
         request_bytes,
         client_type.clone(),
         pubsub_callback,
         address_resolver,
         credential_provider,
         client_id,
-    ) {
+        client_id as u64,
+    ))
+}
+
+/// Boxes a client creation result as the `ConnectionResponse` returned across the C ABI.
+fn connection_response(
+    result: Result<*const ClientAdapter, CreateClientError>,
+) -> *const ConnectionResponse {
+    let response = match result {
         Err(err) => ConnectionResponse {
             conn_ptr: std::ptr::null(),
             connection_error_message: CString::into_raw(
@@ -3482,6 +3507,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///   - `lib_name`: Library name identifier (string)
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
+///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
 ///   - `compression_config`: Compression settings with `enabled` (bool), `backend` ("ZSTD" or "LZ4"), optional `compression_level` (i32), and `min_compression_size` (u32) (object)
@@ -3494,6 +3520,13 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///
 /// * `pubsub_callback`: Optional callback function for pub/sub messages (0 for none).
 ///
+/// * `client_id`: Passed to `credential_provider`. Allocate it with [`glide_allocate_client_id`]
+///   (cast to `usize`); pass 0 when there is no provider.
+///
+/// * `credential_provider`: Optional custom AWS credential provider. Pass `NULL` to use the default
+///   AWS credential chain. A non-null provider requires `iam_credentials` in `extra_options_json`
+///   and must satisfy the [`CredentialProviderCallback`] contract.
+///
 /// # Returns
 ///
 /// A pointer to a `ConnectionResponse`. The caller must call [`free_connection_response`] when done.
@@ -3502,11 +3535,11 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///
 /// ```c
 /// // Simple URI
-/// create_client_from_uri("valkey://localhost:6379", NULL, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", NULL, &client_type, 0, 0, NULL);
 ///
 /// // URI with basic options
 /// const char* basic_opts = "{\"request_timeout\": 5000, \"client_name\": \"myapp\"}";
-/// create_client_from_uri("valkey://localhost:6379", basic_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", basic_opts, &client_type, 0, 0, NULL);
 ///
 /// // URI with advanced options
 /// const char* advanced_opts = "{"
@@ -3520,7 +3553,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///     "},"
 ///     "\"client_az\": \"us-west-2a\""
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", advanced_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", advanced_opts, &client_type, 0, 0, NULL);
 ///
 /// // TLS with custom CA certificates
 /// const char* tls_opts = "{"
@@ -3528,7 +3561,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///     "\"client_cert\": \"-----BEGIN CERTIFICATE-----\\n...\","
 ///     "\"client_key\": \"-----BEGIN PRIVATE KEY-----\\n...\""
 /// "}";
-/// create_client_from_uri("valkeys://secure.example.com:6380", tls_opts, &client_type, 0);
+/// create_client_from_uri("valkeys://secure.example.com:6380", tls_opts, &client_type, 0, 0, NULL);
 ///
 /// // Compression and periodic checks
 /// const char* compression_opts = "{"
@@ -3542,7 +3575,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///         "\"manual_interval\": {\"duration_in_sec\": 30}"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", compression_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", compression_opts, &client_type, 0, 0, NULL);
 ///
 /// // AWS IAM authentication
 /// const char* iam_opts = "{"
@@ -3553,7 +3586,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///         "\"refresh_interval_seconds\": 900"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://my-cluster.aws.com:6379", iam_opts, &client_type, 0);
+/// create_client_from_uri("valkey://my-cluster.aws.com:6379", iam_opts, &client_type, 0, 0, NULL);
 ///
 /// // Pre-subscribe to pub/sub channels
 /// const char* pubsub_opts = "{"
@@ -3563,7 +3596,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///         "\"2\": [\"shard-channel\"]"      // Sharded
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", pubsub_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", pubsub_opts, &client_type, 0, 0, NULL);
 ///
 /// // Client-side caching
 /// const char* cache_opts = "{"
@@ -3574,7 +3607,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///         "\"enable_metrics\": true"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", cache_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", cache_opts, &client_type, 0, 0, NULL);
 /// ```
 ///
 /// # Safety
@@ -3583,66 +3616,38 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 /// * If `extra_options_json` is non-null, it must be a valid null-terminated C string containing valid JSON.
 /// * `client_type` must be a valid pointer to a `ClientType`.
 /// * If `pubsub_callback` is non-zero, it must be a valid function pointer that lives while the client is open/active.
+/// * If `credential_provider` is non-null, the [`CredentialProviderCallback`] safety contract applies.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn create_client_from_uri(
     uri_str: *const c_char,
     extra_options_json: *const c_char,
     client_type: *const ClientType,
     pubsub_callback: PubSubCallback,
+    client_id: usize,
+    credential_provider: CredentialProviderCallback,
 ) -> *const ConnectionResponse {
     assert!(!uri_str.is_null());
     let client_type = unsafe { &*client_type };
-
-    let response = match create_client_from_uri_internal(uri_str, extra_options_json) {
-        Err(err) => ConnectionResponse {
-            conn_ptr: std::ptr::null(),
-            connection_error_message: CString::into_raw(
-                CString::new(err).expect("Couldn't convert error message to CString"),
-            ),
-            connection_error_type: ConnectionErrorType::Unspecified,
-        },
-        Ok(connection_request) => {
-            // Convert ConnectionRequest to protobuf bytes to reuse existing logic
-            let request_bytes = connection_request
+    let result = create_client_from_uri_internal(uri_str, extra_options_json)
+        .and_then(|request| {
+            // Serialize to protobuf bytes to reuse the protobuf client creation path.
+            request
                 .write_to_bytes()
-                .map_err(|err| format!("Failed to serialize connection request: {}", err));
-
-            match request_bytes {
-                Err(err) => ConnectionResponse {
-                    conn_ptr: std::ptr::null(),
-                    connection_error_message: CString::into_raw(
-                        CString::new(err).expect("Couldn't convert error message to CString"),
-                    ),
-                    connection_error_type: ConnectionErrorType::Unspecified,
-                },
-                Ok(bytes) => {
-                    match create_client_internal(
-                        &bytes,
-                        client_type.clone(),
-                        pubsub_callback,
-                        None,
-                        None,
-                        0,
-                    ) {
-                        Err(err) => ConnectionResponse {
-                            conn_ptr: std::ptr::null(),
-                            connection_error_message: CString::into_raw(
-                                CString::new(err.message)
-                                    .expect("Couldn't convert error message to CString"),
-                            ),
-                            connection_error_type: err.error_type,
-                        },
-                        Ok(client) => ConnectionResponse {
-                            conn_ptr: client as *const c_void,
-                            connection_error_message: std::ptr::null(),
-                            connection_error_type: ConnectionErrorType::Unspecified,
-                        },
-                    }
-                }
-            }
-        }
-    };
-    Box::into_raw(Box::new(response))
+                .map_err(|err| format!("Failed to serialize connection request: {err}"))
+        })
+        .map_err(CreateClientError::from)
+        .and_then(|bytes| {
+            create_client_internal(
+                &bytes,
+                client_type.clone(),
+                pubsub_callback,
+                None,
+                credential_provider,
+                client_id,
+                0, // URI clients never use the async pipe.
+            )
+        });
+    connection_response(result)
 }
 
 /// Normalizes Valkey URI schemes to their Redis equivalents understood by `parse_redis_url`.
@@ -3833,6 +3838,97 @@ fn create_client_from_uri_internal(
 }
 
 #[cfg(test)]
+mod tests_pipe_client_id {
+    //! Only the protobuf entry points set a nonzero pipe ID.
+    use super::*;
+    use std::ffi::CString;
+
+    const CLIENT_ID: usize = 0x1234;
+
+    unsafe extern "C-unwind" fn ignore_success(_: usize, _: *const CommandResponse) {}
+
+    unsafe extern "C-unwind" fn ignore_failure(_: usize, _: *const c_char, _: RequestErrorType) {}
+
+    fn async_client() -> ClientType {
+        ClientType::AsyncClient {
+            success_callback: ignore_success,
+            failure_callback: ignore_failure,
+            allow_stack_response: false,
+        }
+    }
+
+    /// Returns the pipe ID and push delivery mode of the created client, then closes it.
+    unsafe fn pipe_routing(response: *const ConnectionResponse) -> (u64, AsyncPushDeliveryMode) {
+        unsafe {
+            let adapter = (*response).conn_ptr as *const ClientAdapter;
+            assert!(
+                !adapter.is_null(),
+                "{:?}",
+                CStr::from_ptr((*response).connection_error_message)
+            );
+            let routing = (
+                (*adapter).pipe_client_id.load(Ordering::Relaxed),
+                (*adapter).async_push_delivery,
+            );
+            close_client((*response).conn_ptr);
+            free_connection_response(response as *mut ConnectionResponse);
+            routing
+        }
+    }
+
+    #[test]
+    fn uri_client_never_uses_the_async_pipe() {
+        let uri = CString::new("valkey://127.0.0.1:1").unwrap();
+        let options = CString::new(r#"{"lazy_connect": true}"#).unwrap();
+        let client_type = async_client();
+        let response = unsafe {
+            create_client_from_uri(
+                uri.as_ptr(),
+                options.as_ptr(),
+                &client_type,
+                None,
+                CLIENT_ID,
+                None,
+            )
+        };
+        assert_eq!(
+            unsafe { pipe_routing(response) },
+            (0, AsyncPushDeliveryMode::Disabled)
+        );
+    }
+
+    #[test]
+    fn protobuf_client_uses_its_client_id_as_pipe_id() {
+        let mut request = connection_request::ConnectionRequest::new();
+        request.lazy_connect = true;
+        let mut address = connection_request::NodeAddress::new();
+        address.host = "127.0.0.1".into();
+        address.port = 1;
+        request.addresses.push(address);
+        let request = request.write_to_bytes().unwrap();
+        let client_type = async_client();
+        let response = unsafe {
+            create_client_with_credential_provider(
+                request.as_ptr(),
+                request.len(),
+                &client_type,
+                None,
+                None,
+                CLIENT_ID,
+                None,
+            )
+        };
+        assert_eq!(
+            unsafe { pipe_routing(response) },
+            (
+                CLIENT_ID as u64,
+                AsyncPushDeliveryMode::Pipe(CLIENT_ID as u64)
+            )
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests_create_client_from_uri_internal {
     //! Direct unit tests for `create_client_from_uri_internal`. The wider
     //! integration suite in `ffi/tests/test_create_client_from_uri.rs` only
@@ -3995,6 +4091,27 @@ mod tests_create_client_from_uri_internal {
         format!(
             r#"{{"iam_credentials": {{"cluster_name": "my-cluster", "region": "us-east-1", "service_type": "ELASTICACHE", "refresh_interval_seconds": {refresh_interval_seconds}}}}}"#
         )
+    }
+
+    #[test]
+    fn search_coordinator_option_defaults_off_and_is_applied() {
+        let mut request = connection_request::ConnectionRequest::new();
+        assert!(!request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": true}"#).unwrap();
+        assert!(request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": false}"#).unwrap();
+        assert!(!request.search_coordinator);
+    }
+
+    #[test]
+    fn search_coordinator_option_rejects_non_boolean() {
+        let mut request = connection_request::ConnectionRequest::new();
+        let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
+            .expect_err("expected type error");
+        assert!(
+            err.contains("search_coordinator must be a boolean"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -4230,6 +4347,7 @@ fn is_known_connection_options_json_key(key: &str) -> bool {
             | "lib_name"
             | "tcp_nodelay"
             | "lazy_connect"
+            | "search_coordinator"
             | "read_only"
             | "node_discovery_mode"
             | "pubsub_reconciliation_interval_ms"
@@ -4488,6 +4606,14 @@ fn apply_json_options(
             .as_bool()
             .ok_or_else(|| "lazy_connect must be a boolean".to_string())?;
         request.lazy_connect = enabled;
+    }
+
+    // Handle search_coordinator
+    if let Some(coordinator) = obj.get("search_coordinator") {
+        let enabled = coordinator
+            .as_bool()
+            .ok_or_else(|| "search_coordinator must be a boolean".to_string())?;
+        request.search_coordinator = enabled;
     }
 
     // Handle read_only
@@ -5044,9 +5170,11 @@ impl ResponseArena {
     /// Accepts anything convertible to `Bytes`; `Vec<u8>` converts zero-copy.
     ///
     /// The returned pointer aliases the (possibly shared) `Bytes` buffer —
-    /// for zero-copy `BulkString`s that is the decoded network frame, shared
-    /// by every other slice of the same response and recycled through
-    /// `buf_pool` after release. It is therefore read-only and valid only
+    /// for zero-copy `BulkString`s that is the buffer the decoder took the
+    /// frame from: for most frames up to 4 KiB, the connection's read buffer
+    /// itself, shared with other responses decoded from it; otherwise a copy
+    /// of the frame (recycled through `buf_pool` after release above 4 KiB),
+    /// shared by every slice of that frame. It is therefore read-only and valid only
     /// until the arena releases its strings (`return_to_pool`); see the
     /// `CommandResponse::string_value` contract.
     fn store_string(&mut self, data: impl Into<bytes::Bytes>) -> (*mut c_char, i64) {
@@ -5191,8 +5319,19 @@ impl ResponseArena {
                 self.nodes[idx].sets_value = child_start as *mut CommandResponse;
             }
             Value::ServerError(server_error) => {
-                let msg = error_message(&server_error.into()).into_bytes();
+                let error = server_error.into();
+                let msg = error_message(&error).into_bytes();
                 let (ptr, len) = self.store_string(msg);
+                // Only a node that did not answer in time or that the client has
+                // no connection to is marked, so a nested error without partial
+                // results keeps `int_value` 0.
+                let error_type = errors::error_type(&error);
+                if matches!(
+                    error_type,
+                    RequestErrorType::Timeout | RequestErrorType::Disconnect
+                ) {
+                    self.nodes[idx].int_value = error_type as i64;
+                }
                 self.nodes[idx].response_type = ResponseType::Error;
                 self.nodes[idx].string_value = ptr;
                 self.nodes[idx].string_value_len = len;
@@ -5303,6 +5442,50 @@ mod tests_response_arena {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn error_nodes_carry_their_request_error_type() {
+        let value = Value::Array(vec![
+            redis::parse_redis_value(b"-EXECABORT aborted\r\n").unwrap(),
+            redis::parse_redis_value(b"-ERR boom\r\n").unwrap(),
+            // A server reply coded `Timeout` is not a client timeout.
+            redis::parse_redis_value(b"-Timeout limit was reached\r\n").unwrap(),
+            // A node that did not answer in a partial-results reply.
+            Value::ServerError(redis::ServerError::ExtensionError {
+                code: redis::TIMEOUT_ERROR_CODE.into(),
+                detail: Some("timed out".into()),
+            }),
+            // A node the client has no connection to.
+            Value::ServerError(redis::ServerError::from_error_keeping_kind(
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+            )),
+        ]);
+
+        let (root, arena_ptr) =
+            valkey_value_to_arena_response(value, &[]).expect("arena build failed");
+        unsafe {
+            let root = &*root;
+            // Only a client timeout or connection error is marked; other
+            // nested errors keep 0.
+            let expected = [
+                RequestErrorType::Unspecified,
+                RequestErrorType::Unspecified,
+                RequestErrorType::Unspecified,
+                RequestErrorType::Timeout,
+                RequestErrorType::Disconnect,
+            ];
+            for (i, error_type) in expected.into_iter().enumerate() {
+                let node = &*root.array_value.add(i);
+                assert!(matches!(node.response_type, ResponseType::Error));
+                // MIRI links a stub `glide_core::errors::error_type` that always
+                // returns `Unspecified`; the classification is only real here.
+                if !cfg!(miri) {
+                    assert_eq!(node.int_value, error_type as i64, "node {i}");
+                }
+            }
+            free_response_arena(arena_ptr);
+        }
+    }
 
     /// Owner for `Bytes::from_owner` that records when the allocation is
     /// released, so tests can observe whether a `Bytes` slice is still
@@ -5496,6 +5679,54 @@ pub unsafe extern "C-unwind" fn command(
     }
 }
 
+/// Same as [`command`], but a command sent to all nodes or all primaries whose
+/// reply is a map keyed by node address (such as `INFO`) returns an entry for
+/// every target node instead of failing on the first node error. A failed
+/// node's entry is an `Error` response whose `int_value` is `Timeout` if the
+/// node did not answer in time, `Disconnect` if the client lost its connection
+/// to the node or could not connect to it, and `Unspecified` otherwise. A node
+/// has not answered in time when it has not answered by the request timeout
+/// minus a margin of a tenth of it, kept between 2 ms and 100 ms (a quarter of
+/// it under 8 ms), and the call itself fails with a timeout if it has not
+/// finished by the request timeout plus the same margin. Node failures fail the
+/// call only when the client has no connection to any target node; otherwise
+/// every target node gets an entry, even when all of them fail. Other routes
+/// behave as with [`command`].
+///
+/// # Safety
+///
+/// Same contract as [`command`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn command_with_partial_results(
+    client_adapter_ptr: *const c_void,
+    request_id: usize,
+    command_type: RequestType,
+    arg_count: c_ulong,
+    args: *const usize,
+    args_len: *const c_ulong,
+    route_bytes: *const u8,
+    route_bytes_len: usize,
+    span_ptr: u64,
+) -> *mut CommandResult {
+    unsafe {
+        execute_command(
+            client_adapter_ptr,
+            request_id,
+            command_type,
+            arg_count,
+            args,
+            args_len,
+            RouteInput::ProtobufBytes {
+                route_bytes,
+                route_bytes_len,
+            },
+            None,
+            span_ptr,
+            true,
+        )
+    }
+}
+
 /// Where routing info came from across the FFI boundary: legacy protobuf
 /// bytes ([`command_with_buffer`]) or a [`RouteInfo`] C-struct
 /// ([`command_with_route_info`]).
@@ -5522,7 +5753,8 @@ impl RouteInput {
                 route_bytes,
                 route_bytes_len,
             } => unsafe { Self::resolve_protobuf_bytes(route_bytes, route_bytes_len, cmd) },
-            RouteInput::RouteInfo(route_info) => unsafe { Ok(create_route(route_info, Some(cmd))) },
+            RouteInput::RouteInfo(route_info) => unsafe { create_route(route_info, Some(cmd)) }
+                .map_err(|err| RedisError::from((ErrorKind::ClientError, "Invalid route", err))),
         }
     }
 
@@ -5666,6 +5898,7 @@ unsafe fn execute_command(
     route_input: RouteInput,
     response_buffer: Option<ResponseBuffer>,
     span_ptr: u64,
+    allow_partial_results: bool,
 ) -> *mut CommandResult {
     let client_adapter = unsafe {
         // we increment the strong count to ensure that the client is not dropped just because we turned it into an Arc.
@@ -5745,6 +5978,7 @@ unsafe fn execute_command(
     if span_ptr != 0 {
         cmd.set_span(unsafe { get_unsafe_span_from_ptr(Some(span_ptr)) });
     }
+    cmd.set_allow_partial_results(allow_partial_results);
 
     if let Some(ref span) = cmd.span() {
         set_db_attributes(span, &cmd, &client_adapter.core.client);
@@ -5757,7 +5991,7 @@ unsafe fn execute_command(
         }
     };
 
-    // Inflight tracking is handled by send_command() via InflightRequestTracker on Cmd.
+    // Inflight tracking is handled by send_command(), which reserves its own slot.
     let mut client = client_adapter.core.client.clone();
 
     // Abandon monitor integration: for pool-borrowed clients refresh the inactivity
@@ -5873,6 +6107,7 @@ unsafe fn execute_command_with_buffer(
             },
             response_buffer,
             span_ptr,
+            false,
         )
     }
 }
@@ -6674,6 +6909,9 @@ impl From<&SlotType> for SlotAddr {
 /// * `route_type`, `slot_id` and `slot_type`, if route is a Slot ID route;
 /// * `route_type`, `slot_key` and `slot_type`, if route is a Slot key route;
 /// * `route_type`, `hostname` and `port`, if route is a Address route;
+///
+/// A `slot_key` or `hostname` that is not valid UTF-8 fails the command or batch that uses the
+/// route with an error.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RouteInfo {
@@ -6694,6 +6932,23 @@ pub struct CmdInfo {
     pub args: *const *const u8,
     pub arg_count: usize,
     pub args_len: *const usize,
+    /// Optional route for this command alone; `null` for none. Borrowed: it must stay valid until
+    /// [`batch`] returns.
+    ///
+    /// * A non-atomic batch on a cluster client sends the command to the route's node. A
+    ///   `Random` route may reuse a node another command in the batch already goes to.
+    /// * A non-atomic batch on a standalone client ignores it, as it ignores a batch-level route.
+    /// * The batch fails if the route is multi-node, if the batch is atomic, if the batch also has
+    ///   a batch-level route, or if the route's `slot_key` or `hostname` is not valid UTF-8 (use a
+    ///   `SlotId` route for a binary key).
+    /// * The whole batch also fails, whatever `raise_on_error` is, if the route selects no
+    ///   connection, for example an address that isn't in the topology.
+    /// * A `MOVED` or `ASK` reply to the command is followed like any other redirect, so the
+    ///   command can end up on another node than the route selected.
+    ///
+    /// A caller that builds `CmdInfo` field by field must set this field: a caller written for the
+    /// layout without it still compiles, and leaves it uninitialised.
+    pub route_info: *const RouteInfo,
 }
 
 #[repr(C)]
@@ -6785,7 +7040,19 @@ pub unsafe extern "C" fn batch(
         set_db_batch_attributes(span, pipeline.commands(), &client_adapter.core.client);
     }
 
-    let (routing, timeout, pipeline_retry_strategy) = unsafe { get_pipeline_options(options_ptr) };
+    let (routing, timeout, pipeline_retry_strategy) =
+        match unsafe { get_pipeline_options(options_ptr) } {
+            Ok(options) => options,
+            Err(err) => {
+                return unsafe {
+                    client_adapter.handle_custom_error(
+                        err,
+                        RequestErrorType::Unspecified,
+                        callback_index,
+                    )
+                };
+            }
+        };
 
     // Increment the blocking counter BEFORE spawning — on the synchronous caller's thread — so the
     // abandon monitor cannot observe a window where the task is in-flight but the counter
@@ -6837,25 +7104,32 @@ pub unsafe extern "C" fn batch(
         let decompressed = glide_core::compression::try_decompress_batch_response(
             result?,
             compression_manager_for_decompression.as_deref(),
+            raise_on_error,
         )?;
         Ok(decompressed)
     })
 }
 
-/// Convert raw C string to a rust string.
+/// Convert a route's raw C string to a rust string; `field` names it in the error.
 ///
 /// # Safety
 ///
 /// * `ptr` must be able to be safely casted to a valid [`CStr`] via [`CStr::from_ptr`]. See the safety documentation of [`std::ffi::CStr::from_ptr`].
-unsafe fn ptr_to_str(ptr: *const c_char) -> String {
+unsafe fn ptr_to_str(ptr: *const c_char, field: &str) -> Result<String, String> {
     if !ptr.is_null() {
-        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().into()
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map(Into::into)
+            .map_err(|_| format!("the route's {field} is not valid UTF-8"))
     } else {
-        "".into()
+        Ok("".into())
     }
 }
 
 /// Convert route configuration to a corresponding object.
+///
+/// Returns an error if the route's `slot_key` (for a `SlotKey` route) or `hostname` (for a
+/// `ByAddress` route) is not valid UTF-8.
 ///
 /// # Safety
 /// * `route_ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`RouteInfo`] struct.
@@ -6864,40 +7138,44 @@ unsafe fn ptr_to_str(ptr: *const c_char) -> String {
 pub(crate) unsafe fn create_route(
     route_ptr: *const RouteInfo,
     cmd: Option<&Cmd>,
-) -> Option<RoutingInfo> {
+) -> Result<Option<RoutingInfo>, String> {
     if route_ptr.is_null() {
-        return None;
+        return Ok(None);
     }
     let route = unsafe { *route_ptr };
-    match route.route_type {
-        RouteType::Random => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
-        RouteType::AllNodes => Some(RoutingInfo::MultiNode((
+    Ok(Some(match route.route_type {
+        RouteType::Random => RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        RouteType::AllNodes => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllNodes,
-            cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
-        ))),
-        RouteType::AllPrimaries => Some(RoutingInfo::MultiNode((
+            cmd.and_then(|c| c.command())
+                .and_then(|name| ResponsePolicy::for_command(&name)),
+        )),
+        RouteType::AllPrimaries => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllMasters,
-            cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
-        ))),
-        RouteType::SlotId => Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
+            cmd.and_then(|c| c.command())
+                .and_then(|name| ResponsePolicy::for_command(&name)),
+        )),
+        RouteType::SlotId => {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
                 // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
                 // slots.
                 route.slot_id as u16,
                 (&route.slot_type).into(),
-            )),
-        )),
-        RouteType::SlotKey => Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(unsafe { ptr_to_str(route.slot_key) }.as_bytes()),
+            )))
+        }
+        RouteType::SlotKey => {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(
+                    unsafe { ptr_to_str(route.slot_key, "slot_key") }?.as_bytes(),
+                ),
                 (&route.slot_type).into(),
-            )),
-        )),
-        RouteType::ByAddress => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-            host: unsafe { ptr_to_str(route.hostname) },
+            )))
+        }
+        RouteType::ByAddress => RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: unsafe { ptr_to_str(route.hostname, "hostname") }?,
             port: route.port as u16,
-        })),
-    }
+        }),
+    }))
 }
 
 /// Applies compression to command arguments if compression is enabled.
@@ -6985,6 +7263,8 @@ pub(crate) unsafe fn create_cmd(
 ///   They must be able to be safely casted to a valid to a slice of the corresponding type via [`from_raw_parts`]. See the safety documentation of [`from_raw_parts`].
 /// * Every pointer stored in `cmds` must not be `null` and must point to a valid [`CmdInfo`] structure.
 /// * All data in referred [`CmdInfo`] structure(s) should be valid. See the safety documentation of [`create_cmd`].
+/// * `route_info` in each [`CmdInfo`] could be `null`, but if it is not `null`, it must be a valid pointer to a
+///   [`RouteInfo`] struct. See the safety documentation of [`create_route`].
 pub(crate) unsafe fn create_pipeline(
     ptr: *const BatchInfo,
     compression_manager: Option<&std::sync::Arc<glide_core::compression::CompressionManager>>,
@@ -6993,9 +7273,22 @@ pub(crate) unsafe fn create_pipeline(
     let cmd_pointers = unsafe { from_raw_parts(info.cmds, info.cmd_count) };
     let mut pipeline = Pipeline::with_capacity(info.cmd_count);
     for (i, cmd_ptr) in cmd_pointers.iter().enumerate() {
-        match unsafe { create_cmd(*cmd_ptr, compression_manager) } {
-            Ok(cmd) => pipeline.add_command(cmd),
+        let cmd = match unsafe { create_cmd(*cmd_ptr, compression_manager) } {
+            Ok(cmd) => cmd,
             Err(err) => return Err(format!("Coudln't create {i:?}'th command: {err:?}")),
+        };
+        let route_info = unsafe { (**cmd_ptr).route_info };
+        // No command: it only serves a multi-node route's response policy, and those are rejected
+        let route = unsafe { create_route(route_info, None) }
+            .map_err(|err| format!("Invalid route for the {i:?}'th command: {err}"))?;
+        match route {
+            None => pipeline.add_command(cmd),
+            Some(RoutingInfo::SingleNode(route)) => pipeline.add_command_with_route(cmd, route),
+            Some(RoutingInfo::MultiNode(_)) => {
+                return Err(format!(
+                    "Invalid route for the {i:?}'th command: per-command routes must be single-node routes"
+                ));
+            }
         };
     }
     if info.is_atomic {
@@ -7005,7 +7298,174 @@ pub(crate) unsafe fn create_pipeline(
     Ok(pipeline)
 }
 
+#[cfg(all(test, not(miri)))]
+mod tests_create_pipeline_routes {
+    use super::*;
+    use redis::cluster_routing::{Route, SlotAddr};
+
+    /// Builds a `CLUSTER MYID` command with `route` and converts a one-command batch.
+    fn pipeline_with_route(route: Option<&RouteInfo>) -> Result<Pipeline, String> {
+        let args: [&[u8]; 2] = [b"CLUSTER", b"MYID"];
+        let arg_ptrs: Vec<*const u8> = args.iter().map(|a| a.as_ptr()).collect();
+        let arg_lens: Vec<usize> = args.iter().map(|a| a.len()).collect();
+        let cmd = CmdInfo {
+            request_type: RequestType::CustomCommand,
+            args: arg_ptrs.as_ptr(),
+            arg_count: args.len(),
+            args_len: arg_lens.as_ptr(),
+            route_info: route.map_or(std::ptr::null(), |r| r as *const RouteInfo),
+        };
+        let cmds = [&cmd as *const CmdInfo];
+        let batch = BatchInfo {
+            cmd_count: cmds.len(),
+            cmds: cmds.as_ptr(),
+            is_atomic: false,
+        };
+        unsafe { create_pipeline(&batch, None) }
+    }
+
+    fn route_info(route_type: RouteType) -> RouteInfo {
+        RouteInfo {
+            route_type,
+            slot_id: 0,
+            slot_key: std::ptr::null(),
+            slot_type: SlotType::Primary,
+            hostname: std::ptr::null(),
+            port: 0,
+        }
+    }
+
+    #[test]
+    fn null_route_adds_an_unrouted_command() {
+        let pipeline = pipeline_with_route(None).expect("pipeline");
+        assert!(!pipeline.has_command_routes());
+    }
+
+    #[test]
+    fn slot_key_route_is_kept_for_its_command() {
+        let key = CString::new("a").unwrap();
+        let route = RouteInfo {
+            slot_key: key.as_ptr(),
+            ..route_info(RouteType::SlotKey)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(b"a"),
+                SlotAddr::Master
+            )))
+        );
+    }
+
+    #[test]
+    fn slot_id_random_and_address_routes_are_kept() {
+        let route = RouteInfo {
+            slot_id: 42,
+            slot_type: SlotType::Replica,
+            ..route_info(RouteType::SlotId)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::SpecificNode(Route::new(
+                42,
+                SlotAddr::ReplicaRequired
+            )))
+        );
+
+        let pipeline = pipeline_with_route(Some(&route_info(RouteType::Random))).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::Random)
+        );
+
+        let host = CString::new("localhost").unwrap();
+        let route = RouteInfo {
+            hostname: host.as_ptr(),
+            port: 6379,
+            ..route_info(RouteType::ByAddress)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::ByAddress {
+                host: "localhost".to_string(),
+                port: 6379
+            })
+        );
+    }
+
+    #[test]
+    fn non_utf8_route_strings_are_rejected_without_panicking() {
+        let bad = CString::new(vec![0xff, 0xfe]).unwrap();
+        for route in [
+            RouteInfo {
+                slot_key: bad.as_ptr(),
+                ..route_info(RouteType::SlotKey)
+            },
+            RouteInfo {
+                hostname: bad.as_ptr(),
+                port: 6379,
+                ..route_info(RouteType::ByAddress)
+            },
+        ] {
+            let err = pipeline_with_route(Some(&route)).expect_err("non-UTF-8 route string");
+            assert!(err.contains("is not valid UTF-8"), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_utf8_batch_and_command_routes_are_rejected_without_panicking() {
+        let bad = CString::new(vec![0xff, 0xfe]).unwrap();
+        for route in [
+            RouteInfo {
+                slot_key: bad.as_ptr(),
+                ..route_info(RouteType::SlotKey)
+            },
+            RouteInfo {
+                hostname: bad.as_ptr(),
+                port: 6379,
+                ..route_info(RouteType::ByAddress)
+            },
+        ] {
+            let options = BatchOptionsInfo {
+                retry_server_error: false,
+                retry_connection_error: false,
+                has_timeout: false,
+                timeout: 0,
+                route_info: &route,
+            };
+            let Err(err) = (unsafe { get_pipeline_options(&options) }) else {
+                panic!("non-UTF-8 batch route string was accepted");
+            };
+            assert!(err.contains("is not valid UTF-8"), "{err}");
+
+            let mut cmd = redis::cmd("CLUSTER");
+            cmd.arg("MYID");
+            let err = unsafe { RouteInput::RouteInfo(&route).resolve(&cmd) }
+                .expect_err("non-UTF-8 command route string");
+            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert!(err.to_string().contains("is not valid UTF-8"), "{err}");
+        }
+    }
+
+    #[test]
+    fn multi_node_routes_are_rejected() {
+        for route_type in [RouteType::AllNodes, RouteType::AllPrimaries] {
+            let err = pipeline_with_route(Some(&route_info(route_type)))
+                .expect_err("multi-node per-command route");
+            assert!(
+                err.contains("per-command routes must be single-node routes"),
+                "{err}"
+            );
+        }
+    }
+}
+
 /// Convert [`BatchOptionsInfo`] to a tuple of corresponding values.
+///
+/// Returns an error if the route is invalid. See [`create_route`].
 ///
 /// # Safety
 /// * `ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`BatchOptionsInfo`] struct.
@@ -7013,9 +7473,9 @@ pub(crate) unsafe fn create_pipeline(
 ///   See description of [`RouteInfo`] and the safety documentation of [`create_route`].
 pub(crate) unsafe fn get_pipeline_options(
     ptr: *const BatchOptionsInfo,
-) -> (Option<RoutingInfo>, Option<u32>, PipelineRetryStrategy) {
+) -> Result<(Option<RoutingInfo>, Option<u32>, PipelineRetryStrategy), String> {
     if ptr.is_null() {
-        return (None, None, PipelineRetryStrategy::new(false, false));
+        return Ok((None, None, PipelineRetryStrategy::new(false, false)));
     }
     let info = unsafe { *ptr };
     let timeout = if info.has_timeout {
@@ -7023,13 +7483,14 @@ pub(crate) unsafe fn get_pipeline_options(
     } else {
         None
     };
-    let route = unsafe { create_route(info.route_info, None) };
+    let route = unsafe { create_route(info.route_info, None) }
+        .map_err(|err| format!("Invalid batch route: {err}"))?;
 
-    (
+    Ok((
         route,
         timeout,
         PipelineRetryStrategy::new(info.retry_server_error, info.retry_connection_error),
-    )
+    ))
 }
 
 /// Helper function to extract and validate command name from RequestType.
@@ -7699,7 +8160,6 @@ pub struct OpenTelemetryMetricsConfig {
 pub unsafe extern "C" fn init_open_telemetry(
     open_telemetry_config: *const OpenTelemetryConfig,
 ) -> *const c_char {
-    // TODO #7706: Remove once glide-telemetry's validate_config rejects this.
     // At least one of traces or metrics must be provided
     if unsafe { (*open_telemetry_config).traces.is_null() }
         && unsafe { (*open_telemetry_config).metrics.is_null() }
@@ -8074,18 +8534,19 @@ pub extern "C" fn get_statistics() -> Statistics {
     }
 }
 
-/// Returns the minimum size in bytes for compression.
+/// Returns the smallest value accepted for the compression `min_compression_size` setting.
 ///
-/// This constant represents the minimum size a value must be to be eligible for compression.
-/// It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is always larger
-/// than just the compression header itself.
+/// This constant is the lower bound for the configurable minimum compression size; the default
+/// threshold is 64 bytes. It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is
+/// always larger than just the compression header itself.
 ///
 /// This function allows language bindings to validate compression configuration without
 /// hardcoding the constant, ensuring consistency with the Rust core implementation.
 ///
 /// # Returns
 ///
-/// The minimum compression size in bytes (currently 6 bytes: 5-byte header + 1 byte data).
+/// The smallest accepted `min_compression_size` in bytes (currently 6 bytes: 5-byte header + 1 byte
+/// data).
 #[unsafe(no_mangle)]
 pub extern "C" fn get_min_compressed_size() -> c_ulong {
     glide_core::compression::MIN_COMPRESSED_SIZE as c_ulong
@@ -8468,6 +8929,7 @@ pub unsafe extern "C-unwind" fn command_with_route_info(
             RouteInput::RouteInfo(route_info),
             buf_option,
             span_ptr,
+            false,
         )
     }
 }
