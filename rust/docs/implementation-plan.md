@@ -12,6 +12,10 @@ valkey-search 1.3.0), and the state of every issue and PR listed below at
 the time of writing. Re-check issue and PR state before starting each work
 item; anything listed as open may have merged.
 
+**Upstream status re-checked** against `main` at `4dfd56b56` (see
+[Upstream status](#upstream-status)). Where a row below says "merged" or
+"closed", that is the newer state.
+
 ## Ground rules
 
 These apply to every work item.
@@ -86,7 +90,7 @@ Calendar estimate to 1.0 with the staffing above: about 4–5 months.
 
 | ID   | Work                                                                                                                                                                                                                                                          | Done when                                                               |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| M0.1 | Rebase the RFC branch on `upstream/main`. Upstream has 4 newer commits, one of which (`c33ab96b6`) changes `rust/src/telemetry.rs`.                                                                                                                           | `git rev-list --count HEAD..upstream/main` prints `0`                   |
+| M0.1 | Rebase the RFC branch on `upstream/main`. Upstream has 71 newer commits (was 4 at first check), one of which (`c33ab96b6`) changes `rust/src/telemetry.rs`.                                                                                                   | `git rev-list --count HEAD..upstream/main` prints `0`                   |
 | M0.2 | Local prerequisites: Valkey 9.2 server, Docker, toolchains `1.94.1` (current CI) and `1.88` (target MSRV), `cargo-deny`, `cargo-hack`, `cargo-semver-checks`, and `cargo-public-api` (installed with stable; needs a nightly toolchain installed, not active) | `valkey-server --version` shows 9.2; `rustup toolchain list` shows both |
 | M0.3 | Post the RFC and the Path Hash issue upstream (drafts exist), link them from #6915                                                                                                                                                                            | Issues exist and are linked                                             |
 
@@ -112,32 +116,32 @@ naming and layout first, so later items don't churn twice.
 
 ### M2a. API shape (do first, in this order)
 
-| ID   | Work                                                                                                                                                                                  | Tracking              | Depends on | Done when                                                      | Est. |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- | ---------- | -------------------------------------------------------------- | ---- |
-| M2.1 | `with_*` builder naming                                                                                                                                                               | #7702 (PR #7723 open) | —          | PR merged; `migration.md` updated                              | 1    |
-| M2.2 | Option types in one private `src/options/` module, exported at the crate root only                                                                                                    | #7385                 | M2.1       | One public path per option type (checked by the M1.2 snapshot) | 2    |
-| M2.3 | Routing types shaped like redis-rs, GLIDE-owned, Valkey terms (`Primary`), validated `Slot` newtype rejecting ≥ 16384                                                                 | #7678                 | M2.2       | `Route::SlotId` with 20000 cannot be constructed               | 2    |
-| M2.4 | Public `Cmd::<name>` constructors and `Pipeline::add_command`                                                                                                                         | #7292                 | M2.2       | `Cmd::get("k").query_async(&c)` compiles and passes a test     | 1    |
-| M2.5 | redis-rs **2.0** parity target, then **freeze** the snapshot: bump `REDIS_RS_VERSION` in `src/parity_tests/mod.rs` from `1.7.0`, adopt 2.0's typed-return fixes or record differences | #7641                 | M2.2       | Guard green against 2.0; `migration.md` covers 1.x and 2.x     | 4    |
+| ID   | Work                                                                                                                                                                                  | Tracking                            | Depends on | Done when                                                                                                                             | Est. |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| M2.1 | `with_*` builder naming                                                                                                                                                               | #7702 (PR #7723 closed, no live PR) | —          | Maintainer sign-off on the rename recorded in #6915 and a new PR merged (#7723 was closed as not prioritized); `migration.md` updated | 1    |
+| M2.2 | Option types in one private `src/options/` module, exported at the crate root only                                                                                                    | #7385                               | M2.1       | One public path per option type (checked by the M1.2 snapshot)                                                                        | 2    |
+| M2.3 | Routing types shaped like redis-rs, GLIDE-owned, Valkey terms (`Primary`), validated `Slot` newtype rejecting ≥ 16384                                                                 | #7678                               | M2.2       | `Route::SlotId` with 20000 cannot be constructed                                                                                      | 2    |
+| M2.4 | Public `Cmd::<name>` constructors and `Pipeline::add_command`                                                                                                                         | #7292                               | M2.2       | `Cmd::get("k").query_async(&c)` compiles and passes a test                                                                            | 1    |
+| M2.5 | redis-rs **2.0** parity target, then **freeze** the snapshot: bump `REDIS_RS_VERSION` in `src/parity_tests/mod.rs` from `1.7.0`, adopt 2.0's typed-return fixes or record differences | #7641                               | M2.2       | Guard green against 2.0; `migration.md` covers 1.x and 2.x                                                                            | 4    |
 
 ### M2b. Behavior fixes (parallel after M2a)
 
-| ID    | Work                                                                                                                                                                                                 | Tracking         | Done when                                                                                               | Est. |
-| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------- | ---- |
-| M2.6  | Invalid config maps to `GlideError::Configuration`                                                                                                                                                   | #7665 (PR #7715) | merged                                                                                                  | 0.5  |
-| M2.7  | `WATCH`-aborted `exec` is distinguishable from an empty batch                                                                                                                                        | #7672 (PR #7714) | merged                                                                                                  | 0.5  |
-| M2.8  | Reject multi-node routes for batches (core + Rust)                                                                                                                                                   | #7673 (PR #7677) | merged; all bindings' CI green                                                                          | 1    |
-| M2.9  | Lazy-connect failure returns `GlideError::Connection` (core + Rust)                                                                                                                                  | #7653 (PR #7685) | merged                                                                                                  | 0.5  |
-| M2.10 | Subscribe/unsubscribe wait for server confirmation                                                                                                                                                   | #7686            | Publish immediately after `subscribe` is received in a test                                             | 2    |
-| M2.11 | `pubsub_numsub`/`pubsub_shardnumsub` return `HashMap<Bytes, i64>`, like the other clients                                                                                                            | #7688            | Return type changed; tests updated                                                                      | 1    |
-| M2.12 | Sharded pub/sub cluster-only, modeled on the C# client (separate subscription builders, cluster-only trait for sharded commands)                                                                     | #7691            | Sharded subscribe not available on `GlideClient`                                                        | 2    |
-| M2.13 | Reject pub/sub with RESP2 (core + Rust)                                                                                                                                                              | #7683            | `GlideError::Configuration` saying Pub/Sub requires RESP3, when connecting with subscriptions and RESP2 | 1    |
-| M2.14 | Typed multi-node server commands work on cluster clients and return each node's reply (as Java's `ClusterValue`, Python/Node dictionaries)                                                           | #7362            | Cluster integration tests for each affected method                                                      | 2    |
-| M2.15 | Stop keyless `scan`/`scan_match` on cluster clients from paging random nodes: a standalone-only trait or an error pointing to `cluster_scan` (option chosen in #6872); standalone behavior unchanged | #6872            | Chosen behavior tested on cluster; doc comments and `TODO` markers updated; parity guard passes         | 2    |
-| M2.16 | OpenTelemetry exporters configured with endpoint strings                                                                                                                                             | #7701            | merged                                                                                                  | 1    |
-| M2.17 | Deprecated `ZRANGE` variants                                                                                                                                                                         | #7633 (PR #7647) | merged                                                                                                  | 0.5  |
-| M2.18 | Reject empty/whitespace AZ in `ReadFrom`                                                                                                                                                             | #7815            | Config error test                                                                                       | 0.5  |
-| M2.19 | Triage "Connection in recovery" retryability                                                                                                                                                         | #7169            | Decision recorded; fix if confirmed                                                                     | 0.5  |
+| ID    | Work                                                                                                                                                                                                        | Tracking         | Done when                                                                                               | Est. |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------- | ---- |
+| M2.6  | Invalid config maps to `GlideError::Configuration`                                                                                                                                                          | #7665 (PR #7715) | merged                                                                                                  | 0.5  |
+| M2.7  | `WATCH`-aborted `exec` is distinguishable from an empty batch                                                                                                                                               | #7672 (PR #7714) | merged                                                                                                  | 0.5  |
+| M2.8  | Reject multi-node routes for batches (core + Rust). Re-check against per-command routes in non-atomic batches (#7879, merged)                                                                               | #7673 (PR #7677) | merged; all bindings' CI green                                                                          | 1    |
+| M2.9  | Lazy-connect failure returns `GlideError::Connection` (core + Rust)                                                                                                                                         | #7653 (PR #7685) | merged                                                                                                  | 0.5  |
+| M2.10 | Subscribe/unsubscribe wait for server confirmation                                                                                                                                                          | #7686            | Publish immediately after `subscribe` is received in a test                                             | 2    |
+| M2.11 | `pubsub_numsub`/`pubsub_shardnumsub` return `HashMap<Bytes, i64>`, like the other clients                                                                                                                   | #7688            | Return type changed; tests updated                                                                      | 1    |
+| M2.12 | Sharded pub/sub cluster-only, modeled on the C# client (separate subscription builders, cluster-only trait for sharded commands)                                                                            | #7691            | Sharded subscribe not available on `GlideClient`                                                        | 2    |
+| M2.13 | Reject pub/sub with RESP2 (core + Rust)                                                                                                                                                                     | #7683            | `GlideError::Configuration` saying Pub/Sub requires RESP3, when connecting with subscriptions and RESP2 | 1    |
+| M2.14 | Typed multi-node server commands work on cluster clients and return each node's reply (as Java's `ClusterValue`, Python/Node dictionaries). Check overlap with per-node results first (#7751, #7752 merged) | #7362            | Cluster integration tests for each affected method                                                      | 2    |
+| M2.15 | Stop keyless `scan`/`scan_match` on cluster clients from paging random nodes: a standalone-only trait or an error pointing to `cluster_scan` (option chosen in #6872); standalone behavior unchanged        | #6872            | Chosen behavior tested on cluster; doc comments and `TODO` markers updated; parity guard passes         | 2    |
+| M2.16 | OpenTelemetry exporters configured with endpoint strings                                                                                                                                                    | #7701            | merged                                                                                                  | 1    |
+| M2.17 | Deprecated `ZRANGE` variants                                                                                                                                                                                | #7633 (PR #7647) | merged                                                                                                  | 0.5  |
+| M2.18 | Reject empty/whitespace AZ in `ReadFrom`                                                                                                                                                                    | #7815            | Config error test                                                                                       | 0.5  |
+| M2.19 | Triage "Connection in recovery" retryability                                                                                                                                                                | #7169            | Decision recorded; fix if confirmed                                                                     | 0.5  |
 
 ### M2c. New API that changes defaults or adds lifecycle (after M2a)
 
@@ -169,15 +173,15 @@ Order follows `command-gap-analysis.md` section 7. Each row is one PR.
 
 ### M3.1. Valkey 9.x data commands
 
-| ID   | Commands                                         | Tracking                             | Est. |
-| ---- | ------------------------------------------------ | ------------------------------------ | ---- |
-| M3.1 | `DELEX`                                          | #7238 (PR #7843 open, includes Rust) | 0.5  |
-| M3.2 | `INCREX`                                         | #7200                                | 1    |
-| M3.3 | `MSETEX`                                         | #6152                                | 1    |
-| M3.4 | `XACKDEL`, `XDELEX` (`KEEPREF`/`DELREF`/`ACKED`) | #7197                                | 1    |
-| M3.5 | `HSETEX` `NX`/`XX`                               | #7873 (PR #7874 open)                | 0.5  |
-| M3.6 | `EVAL_RO`, `EVALSHA_RO` with `ReadFrom` routing  | #7880                                | 2    |
-| M3.7 | `CONFIG INFO`                                    | new issue                            | 0.5  |
+| ID   | Commands                                         | Tracking                      | Est. |
+| ---- | ------------------------------------------------ | ----------------------------- | ---- |
+| M3.1 | `DELEX`                                          | #7238 (merged in #7843, done) | 0.5  |
+| M3.2 | `INCREX`                                         | #7200                         | 1    |
+| M3.3 | `MSETEX`                                         | #6152                         | 1    |
+| M3.4 | `XACKDEL`, `XDELEX` (`KEEPREF`/`DELREF`/`ACKED`) | #7197                         | 1    |
+| M3.5 | `HSETEX` `NX`/`XX`                               | #7873 (merged in #7874, done) | 0.5  |
+| M3.6 | `EVAL_RO`, `EVALSHA_RO` with `ReadFrom` routing  | #7880                         | 2    |
+| M3.7 | `CONFIG INFO`                                    | new issue                     | 0.5  |
 
 ### M3.2. Modules
 
@@ -185,7 +189,7 @@ Order follows `command-gap-analysis.md` section 7. Each row is one PR.
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ----------- | ----- |
 | M3.8  | `BloomCommands`: 9 `BF.*`; `bf_scandump`/`bf_loadchunk` recorded as differences (valkey-bloom uses `BF.LOAD`)                                                                                                                                                                                                       | #4649               | M3.0        | 3–4   |
 | M3.9  | `JSON.MERGE`; `JSON.MSET` (multi-key, check core multi-slot handling first)                                                                                                                                                                                                                                         | #5883               | M3.0        | 1–2   |
-| M3.10 | **Core search fixes** (glide-core owner): #7593 routing, #7859 read-only list, #7884 `WITHCURSOR` conversion                                                                                                                                                                                                        | #7593, #7859, #7884 | —           | 3     |
+| M3.10 | **Core search fixes** (glide-core owner): #7593 routing (done: #7877, #7907 added opt-in `search_coordinator`), #7859 read-only list, #7884 `WITHCURSOR` conversion                                                                                                                                                 | #7593, #7859, #7884 | —           | 3     |
 | M3.11 | `SearchCommands` for valkey-search 1.3: `FT.CREATE`, `FT.SEARCH`, `FT.AGGREGATE`, `FT.HYBRID`, `FT.CURSOR READ/DEL`, `FT.INFO`, `FT.DROPINDEX`, `FT._LIST`. Retarget #7286 from redis-rs's RediSearch shape. Do **not** add `FT.ALIAS*`/`FT.EXPLAIN*`/`FT.PROFILE` (not in valkey-search 1.3). Cursor ids are `u64` | #7286               | M3.0, M3.10 | 10–15 |
 
 ### M3.3. Path Hash
@@ -222,8 +226,8 @@ typed or explicitly excluded there; `differences.json` has no
 | M4.6  | Value compression                                                                                                                                                                                                                                                                                                                                        | #6878                      | M2.23          | 2    |
 | M4.7  | OpenTelemetry command spans                                                                                                                                                                                                                                                                                                                              | #7699                      | —              | 2    |
 | M4.8  | Unix socket connections (standalone)                                                                                                                                                                                                                                                                                                                     | #7645 (draft PR #7451)     | —              | 1    |
-| M4.9  | `BigInt`/`BigUint` (`num-bigint` 0.5 per PR #7181) and optional `rust_decimal`/`bigdecimal` features                                                                                                                                                                                                                                                     | #7664, #7663               | M2.23          | 2    |
-| M4.10 | Dedicated connections / pooling, following RFC #5815; then `MONITOR`                                                                                                                                                                                                                                                                                     | #6917, #5815, #6919        | #5815 accepted | 5    |
+| M4.9  | `BigInt`/`BigUint` (`num-bigint` 0.5; dependabot PR #7181 was closed unmerged) and optional `rust_decimal`/`bigdecimal` features                                                                                                                                                                                                                         | #7664, #7663               | M2.23          | 2    |
+| M4.10 | Dedicated connections / pooling, following RFC #5815 (closed: shipped as client pool and isolated scopes, preview in 2.6; re-scope to the `pool/scope` issues); then `MONITOR`                                                                                                                                                                           | #6917, #5815, #6919        | #5815 accepted | 5    |
 | M4.11 | `test-util` feature: mock executor with scripted replies, argument assertion helpers                                                                                                                                                                                                                                                                     | RFC "Testing support"      | —              | 3    |
 | M4.12 | Cargo workspace for the published crates; `cargo publish --workspace` in `rust-cd.yml`. #7261 lists five crates, but `rust-cd.yml` also publishes `glide-libfabric-sys` and `glide-rdma`; decide whether they join                                                                                                                                       | #7261                      | M2.24          | 3    |
 | M4.13 | **Engine stage 1** (glide-core owner): `glide_core::protocol` facade (`Value`, `Cmd`, `Pipeline`, `PushInfo`, `PushKind`, errors, routing types); remove `glide-core-engine` from the `Cargo.toml` of `ffi`, `java`, `node/rust-client`, `python/glide-async`, `rust`, `benchmarks/rust`; CI fails if any crate other than `glide-core` names the engine | RFC "Engine independence"  | M2.24          | 8–10 |
@@ -305,3 +309,22 @@ Recorded from the RFC review:
 2. Whether `SUBSTR` and `HMSET` get typed APIs (low value; M3.18 can skip).
 3. Release cadence between 0.11 and 1.0 (one minor per milestone, or per
    few weeks).
+
+## Upstream status
+
+Checked with `gh` against `valkey-io/valkey-glide` `main` at `4dfd56b56`.
+
+**Done upstream:** M3.1 `DELEX` (#7843), M3.5 `HSETEX NX/XX` (#7874), M3.10
+#7593 (#7877, #7907), `info_with_partial_results` for the cluster client
+(#7752).
+
+**Open PRs in flight:** #7715 (M2.6), #7714 (M2.7), #7677 (M2.8), #7685
+(M2.9), #7647 (M2.17), #7451 (M4.8). None merged yet.
+
+**Blocked or stale:**
+
+- M2.1: #7723 closed; no live PR. First item on the critical path.
+- M4.10: #5815 closed; scope changed (see row).
+- M4.9: #7181 closed unmerged.
+
+**All other issues listed in this plan were still open with no PR.**
