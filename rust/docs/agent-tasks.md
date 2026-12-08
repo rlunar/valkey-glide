@@ -162,13 +162,13 @@ file (`src/commands/<family>.rs`) and per `glide-core` file.
 
 ### Wave 0 — setup (human)
 
-| ID   | Task                                                                                                                                             | Owner   |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------- |
-| H0.1 | Rebase `rfc/rust-without-redis-rs` on `upstream/main` (4 commits behind, one touches `rust/src/telemetry.rs`)                                    | @rlunar |
-| H0.2 | Post the RFC and the Path Hash issue upstream; link them from #6915                                                                              | @rlunar |
-| H0.3 | Create `rust/next` on `rlunar/valkey-glide` from current `upstream/main`; enable CI on the fork                                                  | @rlunar |
-| H0.4 | Coordinate with authors of open PRs this list depends on (#7715, #7714, #7677, #7723, #7647, #7685, #7843, #7874) so agents don't duplicate them | @rlunar |
-| H0.5 | Decide the redis-rs 2.0 target: final release, or latest RC if final isn't out (blocks T2.5)                                                     | both    |
+| ID   | Task                                                                                                                                                              | Owner   |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| H0.1 | Rebase `rfc/rust-without-redis-rs` on `upstream/main` (4 commits behind, one touches `rust/src/telemetry.rs`)                                                     | @rlunar |
+| H0.2 | Post the RFC and the Path Hash issue upstream; link them from #6915                                                                                               | @rlunar |
+| H0.3 | Create `rust/next` on `rlunar/valkey-glide` from current `upstream/main`; enable CI on the fork                                                                   | @rlunar |
+| H0.4 | Coordinate with authors of open PRs this list depends on (#7715, #7714, #7677, #7647, #7685; #7723 closed, #7843 and #7874 merged) so agents don't duplicate them | @rlunar |
+| H0.5 | Decide the redis-rs 2.0 target: final release, or latest RC if final isn't out (blocks T2.5)                                                                      | both    |
 
 ### Wave 1 — guardrails (no public API change)
 
@@ -271,13 +271,13 @@ packages: aws-config@1.13.0 requires rustc 1.94.1` (same with
 
 Run in this order. Each needs **design sign-off** from both reviewers.
 
-| ID   | Task                                                                                                                        | Tracking                                                    | Depends on | Red test                                                                                             |
-| ---- | --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------- |
-| T2.1 | `with_*` builder naming                                                                                                     | #7702, PR #7723 (finish or rebase that PR; don't duplicate) | H0.4       | Doctest in `migration.md` using new names fails to compile                                           |
-| T2.2 | Option types in a private `src/options/`, exported at the crate root only                                                   | #7385                                                       | T2.1       | Public API snapshot (T1.2) test expecting no `glide::commands::options::` paths fails                |
-| T2.3 | Routing types: GLIDE-owned, redis-rs-shaped, Valkey terms (`Primary`), `Slot` newtype rejecting ≥ 16384                     | #7678                                                       | T2.2       | Unit test: `Slot::new(16384)` returns `None`; `Slot::new(16383)` returns `Some`                      |
-| T2.4 | Public `Cmd::<name>` constructors and `Pipeline::add_command`                                                               | #7292                                                       | T2.2       | Integration test `Cmd::get(k).query_async(&c)` and `pipe().add_command(Cmd::get(k))` fail to compile |
-| T2.5 | redis-rs 2.0 parity target, then freeze the snapshot (`REDIS_RS_VERSION` in `src/parity_tests/mod.rs`, currently `"1.7.0"`) | #7641                                                       | T2.2, H0.5 | Parity guard fails after the version bump; green after adopting changes or recording differences     |
+| ID   | Task                                                                                                                        | Tracking                                                                    | Depends on | Red test                                                                                             |
+| ---- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------- |
+| T2.1 | `with_*` builder naming                                                                                                     | #7702, PR #7723 closed (no live PR; get maintainer sign-off in #6915 first) | H0.4       | Doctest in `migration.md` using new names fails to compile                                           |
+| T2.2 | Option types in a private `src/options/`, exported at the crate root only                                                   | #7385                                                                       | T2.1       | Public API snapshot (T1.2) test expecting no `glide::commands::options::` paths fails                |
+| T2.3 | Routing types: GLIDE-owned, redis-rs-shaped, Valkey terms (`Primary`), `Slot` newtype rejecting ≥ 16384                     | #7678                                                                       | T2.2       | Unit test: `Slot::new(16384)` returns `None`; `Slot::new(16383)` returns `Some`                      |
+| T2.4 | Public `Cmd::<name>` constructors and `Pipeline::add_command`                                                               | #7292                                                                       | T2.2       | Integration test `Cmd::get(k).query_async(&c)` and `pipe().add_command(Cmd::get(k))` fail to compile |
+| T2.5 | redis-rs 2.0 parity target, then freeze the snapshot (`REDIS_RS_VERSION` in `src/parity_tests/mod.rs`, currently `"1.7.0"`) | #7641                                                                       | T2.2, H0.5 | Parity guard fails after the version bump; green after adopting changes or recording differences     |
 
 ### Wave 3 — fixes and lifecycle (0.11)
 
@@ -335,8 +335,8 @@ Every command task has the same Red structure:
 Use hash tags (`common::tkey`) for multi-key commands so cluster tests hit
 one slot.
 
-**T4.1 `DELEX`** — human coordinate first — #7238, PR #7843 (open, includes
-Rust). Only hand to an agent if #7843 stalls.
+**T4.1 `DELEX`** — human coordinate first — #7238, PR #7843 (merged; done).
+No work left.
 
 - Syntax: `DELEX key (IFEQ | IFNE) value`. Since 9.2.0.
 - Reply: integer `1` deleted, `0` not deleted (also `0` for a missing key).
@@ -446,7 +446,7 @@ depends on T1.8
 
 **T4.9 Core search fixes** — agent — reviewers: @madolson — one PR each
 
-- T4.9a #7593: `FT.SEARCH`/`FT.AGGREGATE` route to the index name's shard in
+- T4.9a #7593 (done: #7877, #7907 added opt-in `search_coordinator`; skip): `FT.SEARCH`/`FT.AGGREGATE` route to the index name's shard in
   cluster mode. Red: cluster test with an index whose data spans shards.
 - T4.9b #7859: add `FT.HYBRID`, `FT.CURSOR` to the read-only list
   (`is_readonly_cmd` in `glide-core/redis-rs/redis/src/cluster_routing.rs`).
@@ -509,23 +509,23 @@ writing tests.
 
 ### Wave 5 — feature parity and infrastructure
 
-| ID    | Task                                                                                                                              | Type                                            | Reviewers | Red test                                                                                                                         |
-| ----- | --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| T5.1  | Circuit breaker config (#6916)                                                                                                    | agent                                           | both      | Config lowering unit test; integration test that the breaker opens                                                               |
-| T5.2  | Client-side caching (#6918)                                                                                                       | agent + design sign-off                         | both      | Cached `GET` served without a server round trip (assert via `INFO commandstats`); invalidation after a write from another client |
-| T5.3  | Client info tag (#6920)                                                                                                           | agent                                           | @rlunar   | `CLIENT INFO` shows the tag                                                                                                      |
-| T5.4  | Custom credentials provider (#6921)                                                                                               | agent + design sign-off                         | both      | Provider called on connect and on rotation                                                                                       |
-| T5.5  | Custom logger (#6922)                                                                                                             | agent + design sign-off                         | @rlunar   | Logger receives core log records                                                                                                 |
-| T5.6  | Value compression (#6878)                                                                                                         | agent                                           | both      | Value stored compressed (`STRLEN` smaller), read back equal                                                                      |
-| T5.7  | OpenTelemetry command spans (#7699)                                                                                               | agent                                           | @rlunar   | File exporter receives a span per command                                                                                        |
-| T5.8  | Unix sockets, standalone (#7645; draft PR #7451)                                                                                  | human coordinate, then agent                    | @rlunar   | Connect over a Unix socket                                                                                                       |
-| T5.9  | `BigInt`/`BigUint`, optional `rust_decimal`/`bigdecimal` (#7664, #7663)                                                           | agent                                           | @rlunar   | Round-trip encode/decode tests per type                                                                                          |
-| T5.10 | `test-util` feature: mock executor and argument assertions                                                                        | agent + design sign-off                         | @rlunar   | Downstream-style test using only public `test-util` API                                                                          |
-| T5.11 | Cargo features in `glide-core`/`glide-telemetry` (`tls`, `tls-aws-lc`, `tls-ring`, `iam`, `telemetry`, `compression`), default-on | agent + design sign-off                         | both      | `cargo hack --feature-powerset` (T1.3) fails until gating compiles; every binding's CI green                                     |
-| T5.12 | Parity guard beyond the command table (#7288)                                                                                     | agent                                           | @rlunar   | Guard detects a seeded missing `hotkeys_*` method                                                                                |
-| T5.13 | Cargo workspace for published crates (#7261)                                                                                      | agent + design sign-off                         | both      | `cargo publish --workspace --dry-run`                                                                                            |
-| T5.14 | Dedicated connections / pooling, then `MONITOR` (#6917, #5815, #6919)                                                             | human (after RFC #5815 is accepted), then agent | both      | —                                                                                                                                |
-| T5.15 | Untested extension-trait commands; shared test matrix (#7236, #7289, #6996, #6997)                                                | agent                                           | @rlunar   | Coverage report lists the commands with no integration test                                                                      |
+| ID    | Task                                                                                                                              | Type                                                    | Reviewers | Red test                                                                                                                         |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| T5.1  | Circuit breaker config (#6916)                                                                                                    | agent                                                   | both      | Config lowering unit test; integration test that the breaker opens                                                               |
+| T5.2  | Client-side caching (#6918)                                                                                                       | agent + design sign-off                                 | both      | Cached `GET` served without a server round trip (assert via `INFO commandstats`); invalidation after a write from another client |
+| T5.3  | Client info tag (#6920)                                                                                                           | agent                                                   | @rlunar   | `CLIENT INFO` shows the tag                                                                                                      |
+| T5.4  | Custom credentials provider (#6921)                                                                                               | agent + design sign-off                                 | both      | Provider called on connect and on rotation                                                                                       |
+| T5.5  | Custom logger (#6922)                                                                                                             | agent + design sign-off                                 | @rlunar   | Logger receives core log records                                                                                                 |
+| T5.6  | Value compression (#6878)                                                                                                         | agent                                                   | both      | Value stored compressed (`STRLEN` smaller), read back equal                                                                      |
+| T5.7  | OpenTelemetry command spans (#7699)                                                                                               | agent                                                   | @rlunar   | File exporter receives a span per command                                                                                        |
+| T5.8  | Unix sockets, standalone (#7645; draft PR #7451)                                                                                  | human coordinate, then agent                            | @rlunar   | Connect over a Unix socket                                                                                                       |
+| T5.9  | `BigInt`/`BigUint`, optional `rust_decimal`/`bigdecimal` (#7664, #7663)                                                           | agent                                                   | @rlunar   | Round-trip encode/decode tests per type                                                                                          |
+| T5.10 | `test-util` feature: mock executor and argument assertions                                                                        | agent + design sign-off                                 | @rlunar   | Downstream-style test using only public `test-util` API                                                                          |
+| T5.11 | Cargo features in `glide-core`/`glide-telemetry` (`tls`, `tls-aws-lc`, `tls-ring`, `iam`, `telemetry`, `compression`), default-on | agent + design sign-off                                 | both      | `cargo hack --feature-powerset` (T1.3) fails until gating compiles; every binding's CI green                                     |
+| T5.12 | Parity guard beyond the command table (#7288)                                                                                     | agent                                                   | @rlunar   | Guard detects a seeded missing `hotkeys_*` method                                                                                |
+| T5.13 | Cargo workspace for published crates (#7261)                                                                                      | agent + design sign-off                                 | both      | `cargo publish --workspace --dry-run`                                                                                            |
+| T5.14 | Dedicated connections / pooling, then `MONITOR` (#6917, #5815 closed: pool and scopes shipped as preview in 2.6; #6919)           | human (re-scope to the `pool/scope` issues), then agent | both      | —                                                                                                                                |
+| T5.15 | Untested extension-trait commands; shared test matrix (#7236, #7289, #6996, #6997)                                                | agent                                                   | @rlunar   | Coverage report lists the commands with no integration test                                                                      |
 
 ### Wave 6 — engine (glide-core; reviewers: @madolson + binding owners)
 
