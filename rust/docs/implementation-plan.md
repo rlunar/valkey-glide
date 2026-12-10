@@ -210,9 +210,10 @@ Order follows `command-gap-analysis.md` section 7. Each row is one PR.
 | M3.18 | `COMMAND *`, `MEMORY *`, `LATENCY HISTOGRAM`, `ROLE`, `SWAPDB`, `WAITAOF`, `SHUTDOWN`, `GEORADIUS*`                                                              | #6292, #7060               | 3    |
 | M3.19 | Remaining #7060 methods (stream conveniences, `scan_options`, `zadd_options`, `invoke_script`, `load_script`) and #7082 option variants, `incr_by_float` (#7262) | #7060, #7082, #7262        | 4    |
 
-**M3 exit:** every user-facing command in `command-gap-analysis.md` is
-typed or explicitly excluded there; `differences.json` has no
-`TODO #7060` entries left.
+**M3 exit (GA scope):** M3.1–M3.13 done. **M3 complete (post-GA, 1.x):**
+M3.14–M3.19 done, so every user-facing command in `command-gap-analysis.md`
+is typed or explicitly excluded there, and `differences.json` has no
+`TODO #7060` entries left (M3.19 clears them).
 
 ## M4. Feature parity and engine stage 1 (0.12+, parallel with M3)
 
