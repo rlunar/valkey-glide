@@ -12,7 +12,7 @@ valkey-search 1.3.0), and the state of every issue and PR listed below at
 the time of writing. Re-check issue and PR state before starting each work
 item; anything listed as open may have merged.
 
-**Upstream status re-checked** against `main` at `4dfd56b56` (see
+**Upstream status re-checked** on 2026-12-16 against `main` at `1f8ba8865` (see
 [Upstream status](#upstream-status)). Where a row below says "merged" or
 "closed", that is the newer state.
 
@@ -313,19 +313,49 @@ Recorded from the RFC review:
 
 ## Upstream status
 
-Checked with `gh` against `valkey-io/valkey-glide` `main` at `4dfd56b56`.
+Checked with `gh` against `valkey-io/valkey-glide` `main` at `1f8ba8865`
+on 2026-12-16 (previous check: `4dfd56b56`). Latest Rust release:
+`rust/v0.10.0` (preview, 2026-11-13).
 
 **Done upstream:** M3.1 `DELEX` (#7843), M3.5 `HSETEX NX/XX` (#7874), M3.10
 #7593 (#7877, #7907), `info_with_partial_results` for the cluster client
 (#7752).
 
-**Open PRs in flight:** #7715 (M2.6), #7714 (M2.7), #7677 (M2.8), #7685
-(M2.9), #7647 (M2.17), #7451 (M4.8). None merged yet.
+**Changes since `4dfd56b56`:** 64 commits, nearly all `glide-core` fixes.
+Only two touch `rust/`: #7716 (reject out-of-range slot IDs) and #8092
+(serde bump). No work item in this plan changed state.
+
+**Open PRs in flight** (none merged):
+
+| PR | Item | State on 2026-12-16 |
+|---|---|---|
+| #7715 | M2.6 | Draft, changes requested |
+| #7714 | M2.7 | Awaiting first review |
+| #7677 | M2.8 | Changes requested, mergeable |
+| #7685 | M2.9 | No review yet |
+| #7647 | M2.17 | Changes requested, mergeable |
+| #7451 | M4.8 | Draft |
 
 **Blocked or stale:**
 
 - M2.1: #7723 closed; no live PR. First item on the critical path.
 - M4.10: #5815 closed; scope changed (see row).
 - M4.9: #7181 closed unmerged.
+
+**New upstream items not yet mapped to a work item:**
+
+- #8027: no common trait unifying `GlideClient` and `GlideClusterClient`
+  (assigned, active). Overlaps the sealed dispatch traits gap in #6915;
+  coordinate before designing a public dispatch trait.
+- #8058: `allow_non_covered_slots` for `cluster_scan`.
+- #8216: expose `recovery_requests_queue_size` in the cluster client
+  configuration.
+- Flaky tests: #8064 (draft fix #8065), #8106 (draft fix #8107), #7956,
+  #7935.
+
+**Gaps in #6915 with no sub-issue yet:** sealed dispatch traits,
+`SyncGlideClient` panicking inside a Tokio runtime, standalone read-only
+mode, a `transaction()` helper, r2d2/bb8 managers, and `ToValkeyArgs` /
+`FromValkeyValue` derives. Filing these is a natural follow-up to M0.3.
 
 **All other issues listed in this plan were still open with no PR.**
