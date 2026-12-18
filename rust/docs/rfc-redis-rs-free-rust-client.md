@@ -707,6 +707,9 @@ accepted), #7169 ("Connection in recovery" not retryable).
 - [command-gap-analysis.md](command-gap-analysis.md): typed-command gaps
   against Valkey 9.2, valkey-search 1.3, valkey-json 1.1, valkey-bloom 1.0
   and redis-rs 1.7
+- [redis-rs-2.0-gap-analysis.md](redis-rs-2.0-gap-analysis.md): non-command
+  gaps against redis-rs 2.0, and what moving the target from 1.7 to 2.0
+  changes
 - `rust/README.md`, `rust/DESIGN.md`, `rust/migration.md`,
   `rust/docs/redis-rs-compatibility.md`, `rust/docs/dev/options.md`
 - redis-rs 2.0 migration guide: https://github.com/redis-rs/redis-rs/blob/main/version2.md
