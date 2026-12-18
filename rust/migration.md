@@ -117,8 +117,9 @@ Notes:
 
   Without building a `Cmd`, `client.custom_command(&["X", "arg"])` sends the
   arguments directly and returns a `ValkeyValue`.
-- Accepted gaps: no Sentinel / unix sockets / async-std (unsupported by
-  glide-core); Pub/Sub stays client-integrated by design; generic code
+- Accepted gaps: no Sentinel / async-std (unsupported by glide-core); no
+  Unix sockets yet (glide-core supports them, the Rust client does not
+  expose them: #7645); Pub/Sub stays client-integrated by design; generic code
   bounded on redis-rs's `ConnectionLike`-based traits should re-bound on
   `glide::AsyncCommands` (performance-motivated deviation).
 
